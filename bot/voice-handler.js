@@ -68,9 +68,13 @@ async function joinVoiceChannel(client, voiceChannelId, options = {}) {
       }
       return;
     }
-    const connection = await client.voice.joinChannel(channel, { selfMute: true });
-    if (prefix) log(`Joining voice channel... Berhasil bergabung: ${channel.name} (Muted)`);
-    else console.log(`[INFO] Berhasil bergabung ke voice channel: ${channel.name} (Muted)`);
+    // selfMute bisa diatur per akun (accounts.json "selfMute": false = unmute).
+    // Default tetap mute seperti perilaku sebelumnya.
+    const selfMute = options.selfMute !== false;
+    const connection = await client.voice.joinChannel(channel, { selfMute });
+    const muteLabel = selfMute ? 'Muted' : 'Unmuted';
+    if (prefix) log(`Joining voice channel... Berhasil bergabung: ${channel.name} (${muteLabel})`);
+    else console.log(`[INFO] Berhasil bergabung ke voice channel: ${channel.name} (${muteLabel})`);
     if (typeof options.onVoiceConnected === 'function') {
       try {
         options.onVoiceConnected(channel);

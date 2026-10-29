@@ -153,9 +153,13 @@ function validateAccount(rawAccount, index, usedNames) {
     stream = null;
   }
 
+  // selfMute opsional per akun. Default true (perilaku lama): akun masuk voice
+  // dalam keadaan mute. Set "selfMute": false di accounts.json untuk unmute.
+  const selfMute = !(rawAccount && rawAccount.selfMute === false);
+
   return {
     skipped: false,
-    account: { name, token, voiceChannelId, allowEnvFallback: false, rpc, stream },
+    account: { name, token, voiceChannelId, allowEnvFallback: false, rpc, stream, selfMute },
   };
 }
 
@@ -169,6 +173,7 @@ function accountFromEnv() {
     token: (process.env.DISCORD_TOKEN || '').trim(),
     voiceChannelId: (process.env.VOICE_CHANNEL_ID || '').trim() || null,
     allowEnvFallback: true,
+    selfMute: String(process.env.SELF_MUTE || '').toLowerCase() !== 'false',
     // Bentuk internal getRpcConfig() kompatibel dengan normalizeRpcConfig().
     rpc: getRpcConfig(),
   };
@@ -310,6 +315,7 @@ function startAccount(account, registry, deps = {}) {
     const voiceOptions = {
       accountName: name,
       allowEnvFallback: account.allowEnvFallback === true,
+      selfMute: account.selfMute !== false,
       onVoiceConnected: () => {
         const current = registry.get(name);
         // Jangan timpa status reconnecting/error dengan voice_connected;

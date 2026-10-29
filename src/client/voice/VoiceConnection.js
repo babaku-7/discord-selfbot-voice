@@ -518,6 +518,15 @@ class VoiceConnection extends EventEmitter {
 
     if (udp) udp.removeAllListeners('error');
 
+    // Lepas listener 'raw' milik instance ini. Tanpa ini setiap VoiceConnection
+    // baru (tiap rejoin) menambah satu listener permanen ke client dan menahan
+    // seluruh graph koneksi lama (receiver, buffer, sesi DAVE) -> OOM.
+    if (this.rawHandler) {
+      this.channel?.client?.removeListener('raw', this.rawHandler);
+      this.rawHandler = null;
+      this.eventHook = false;
+    }
+
     this.sockets.ws = null;
     this.sockets.udp = null;
   }
@@ -687,7 +696,7 @@ class VoiceConnection extends EventEmitter {
         // Setup event...
         if (!this.eventHook) {
           this.eventHook = true; // Dont listen this event two times :/
-          this.channel.client.on('raw', packet => {
+          this.rawHandler = packet => {
             if (typeof packet !== 'object' || !packet.t || !packet.d || !packet.d?.stream_key) {
               return;
             }
@@ -743,7 +752,8 @@ class VoiceConnection extends EventEmitter {
                 }
               }
             }
-          });
+          };
+          this.channel.client.on('raw', this.rawHandler);
         }
 
         connection.sendSignalScreenshare();
@@ -801,7 +811,7 @@ class VoiceConnection extends EventEmitter {
         // Setup event...
         if (!this.eventHook) {
           this.eventHook = true; // Dont listen this event two times :/
-          this.channel.client.on('raw', packet => {
+          this.rawHandler = packet => {
             if (typeof packet !== 'object' || !packet.t || !packet.d || !packet.d?.stream_key) {
               return;
             }
@@ -857,7 +867,8 @@ class VoiceConnection extends EventEmitter {
                 }
               }
             }
-          });
+          };
+          this.channel.client.on('raw', this.rawHandler);
         }
 
         connection.sendSignalScreenshare();

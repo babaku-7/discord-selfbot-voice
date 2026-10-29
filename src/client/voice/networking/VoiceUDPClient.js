@@ -47,11 +47,19 @@ class VoiceConnectionUDPClient extends EventEmitter {
      */
     this.localPort = null;
 
-    this.voiceConnection.on('closing', this.shutdown.bind(this));
+    // Simpan referensi handler supaya bisa dilepas di shutdown(). Tanpa ini
+    // tiap instance VoiceUDP baru menambah listener permanen ke VoiceConnection
+    // yang sama -> listener menumpuk (MaxListenersExceeded) dan graph lama tertahan.
+    this.closingHandler = this.shutdown.bind(this);
+    this.voiceConnection.on('closing', this.closingHandler);
   }
 
   shutdown() {
     this.emit('debug', `[UDP] shutdown requested`);
+    if (this.closingHandler) {
+      this.voiceConnection.removeListener('closing', this.closingHandler);
+      this.closingHandler = null;
+    }
     if (this.socket) {
       this.socket.removeAllListeners('message');
       try {
