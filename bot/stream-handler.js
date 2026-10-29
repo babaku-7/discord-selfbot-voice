@@ -154,6 +154,20 @@ async function startScreenshare(client, rawConfig, accountName) {
   };
 
   function play() {
+    // play() bisa dipanggil ulang oleh scheduleRestart() tanpa melewati stop().
+    // Bersihkan timer & listener percobaan sebelumnya dulu, kalau tidak tiap
+    // restart menambah setInterval + listener baru di objek yang sama.
+    if (statsTimer) {
+      clearInterval(statsTimer);
+      statsTimer = null;
+    }
+    if (dispatcher && typeof dispatcher.removeAllListeners === 'function') {
+      dispatcher.removeAllListeners('videoStatus');
+      dispatcher.removeAllListeners('streamStatus');
+      dispatcher.removeAllListeners('start');
+      dispatcher.removeAllListeners('error');
+    }
+
     dispatcher = streamConnection.playVideo(config.source, {
       fps: config.fps,
       bitrate: config.bitrate,
