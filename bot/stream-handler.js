@@ -56,7 +56,6 @@ function normalizeStreamConfig(raw, accountName) {
   const restartDelayMs = Number.isFinite(raw.restartDelayMs)
     ? clampInt(raw.restartDelayMs, 1, MAX_RESTART_DELAY_MS)
     : DEFAULT_RESTART_DELAY_MS;
-
   return { source, fps, bitrate, restartDelayMs };
 }
 
@@ -100,6 +99,8 @@ async function startScreenshare(client, rawConfig, accountName) {
   let dispatcher;
   let restartTimer = null;
   let statsTimer = null;
+  let streamUpdateHandler = null;
+  let debugHandler = null;
   let restartCount = 0;
   let stopped = false;
 
@@ -113,6 +114,10 @@ async function startScreenshare(client, rawConfig, accountName) {
     if (statsTimer) {
       clearInterval(statsTimer);
       statsTimer = null;
+    }
+    if (streamConnection && typeof streamConnection.removeListener === 'function') {
+      if (streamUpdateHandler) streamConnection.removeListener('streamUpdate', streamUpdateHandler);
+      if (debugHandler) streamConnection.removeListener('debug', debugHandler);
     }
     // Matikan encoder lebih dulu supaya ffmpeg tidak hidup lebih lama dari stream.
     try {
@@ -221,7 +226,12 @@ async function startScreenshare(client, rawConfig, accountName) {
     // tidak bisa dibedakan antara penonton tidak pernah tersambung atau
     // tersambung tapi frame tidak ter-decode.
     if (typeof streamConnection.on === 'function') {
-      streamConnection.on('streamUpdate', (oldData, newData) => {
+      // play() dipanggil ulang saat restart: lepas handler lama dulu supaya
+      // listener tidak menumpuk di objek streamConnection (ini sumber bocor).
+      if (streamUpdateHandler) streamConnection.removeListener('streamUpdate', streamUpdateHandler);
+      if (debugHandler) streamConnection.removeListener('debug', debugHandler);
+
+      streamUpdateHandler = (oldData, newData) => {
         const viewers = newData && Array.isArray(newData.viewerIds) ? newData.viewerIds : [];
         const before = oldData && Array.isArray(oldData.viewerIds) ? oldData.viewerIds.length : 0;
         console.log(
@@ -229,20 +239,20 @@ async function startScreenshare(client, rawConfig, accountName) {
             newData && newData.region ? newData.region : '-'
           } | paused=${newData ? newData.isPaused : '-'}`,
         );
-      });
+      };
+      streamConnection.on('streamUpdate', streamUpdateHandler);
+
+      debugHandler = (message) => {
+        const text = String(message);
+        // Hanya kejadian penting: WS ditutup / error / negosiasi DAVE.
+        if (/\[WS\]|dave|error|closed/i.test(text)) console.log(`${prefix} stream debug: ${text}`);
+      };
+      streamConnection.on('debug', debugHandler);
     }
 
     // Bukti paket benar-benar dikirim library (dispatcher.count naik per paket
     // RTP). Kalau angka ini diam sementara ffmpeg hidup, masalahnya di
     // dispatcher, bukan di encoder.
-    if (typeof streamConnection.on === 'function') {
-      streamConnection.on('debug', (message) => {
-        const text = String(message);
-        // Hanya kejadian penting: WS ditutup / error / negosiasi DAVE.
-        if (/\[WS\]|dave|error|closed/i.test(text)) console.log(`${prefix} stream debug: ${text}`);
-      });
-    }
-
     statsTimer = setInterval(() => {
       if (stopped) return;
       const packets = dispatcher && Number.isFinite(dispatcher.count) ? dispatcher.count : -1;
@@ -270,6 +280,16 @@ async function startScreenshare(client, rawConfig, accountName) {
   if (!streamConnection) {
     console.error(`${prefix} Stream connection tidak tersedia.`);
     return null;
+  }
+
+  // Sama seperti voice connection: library melepas listener 'error' setelah
+  // ready, jadi error WS stream (mis. voice server Discord 5xx) harus dipegang
+  // sendiri atau seluruh proses ikut crash.
+  if (typeof streamConnection.on === 'function') {
+    streamConnection.on('error', (streamError) => {
+      const detail = streamError?.message || streamError?.error?.message || String(streamError);
+      console.warn(`${prefix} Stream connection error: ${detail}`);
+    });
   }
 
   try {

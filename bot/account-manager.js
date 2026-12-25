@@ -1,12 +1,13 @@
 'use strict';
 
 const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 const process = require('node:process');
 const { setupVoiceChannel, resolveVoiceChannelId } = require('./voice-handler.js');
 const { startScreenshare, stopScreenshare } = require('./stream-handler.js');
 const { setupRichPresence, getRpcConfig } = require('./rpc.js');
-const { Client } = require('../src/index.js');
+const { Client, Options } = require('../src/index.js');
 
 const LOCAL_ACCOUNTS_PATH = path.join(__dirname, 'accounts.json');
 const ROOT_ACCOUNTS_PATH = path.join(process.cwd(), 'accounts.json');
@@ -156,10 +157,16 @@ function validateAccount(rawAccount, index, usedNames) {
   // selfMute opsional per akun. Default true (perilaku lama): akun masuk voice
   // dalam keadaan mute. Set "selfMute": false di accounts.json untuk unmute.
   const selfMute = !(rawAccount && rawAccount.selfMute === false);
+  // selfDeaf opsional per akun. Default false: akun masuk tidak dalam keadaan deaf.
+  // Set "selfDeaf": true di accounts.json untuk deafen.
+  const selfDeaf = !!(rawAccount && rawAccount.selfDeaf === true);
+  // Tipe client opsional per akun: 'web' untuk token dari sesi web/browser,
+  // default 'desktop' (fingerprint Discord Desktop).
+  const clientType = rawAccount && rawAccount.clientType === 'web' ? 'web' : 'desktop';
 
   return {
     skipped: false,
-    account: { name, token, voiceChannelId, allowEnvFallback: false, rpc, stream, selfMute },
+    account: { name, token, voiceChannelId, allowEnvFallback: false, rpc, stream, selfMute, selfDeaf, clientType },
   };
 }
 
@@ -182,6 +189,102 @@ function accountFromEnv() {
 function setStatus(registry, name, status) {
   const entry = registry.get(name);
   if (entry) entry.status = status;
+}
+
+/**
+ * Opsi voice untuk satu akun. Dipakai jalur start awal maupun jalur pindah
+ * channel lewat control API, supaya selfMute/selfDeaf dan auto-start
+ * screenshare berperilaku sama di kedua jalur.
+ *
+ * Nilai dibaca lewat getter supaya perubahan accounts.json (hot reload) ikut
+ * terpakai pada rejoin berikutnya tanpa perlu membuat ulang opsi.
+ * @param {Map} registry Registry hasil startAll()
+ * @param {string} name Nama akun
+ * @param {object} client Client Discord akun
+ * @returns {object} Opsi untuk setupVoiceChannel()
+ */
+function buildVoiceOptions(registry, name, client) {
+  const currentAccount = () => {
+    const entry = registry.get(name);
+    return entry ? entry.account : null;
+  };
+
+  return {
+    accountName: name,
+    get allowEnvFallback() {
+      const account = currentAccount();
+      return !!(account && account.allowEnvFallback === true);
+    },
+    get selfMute() {
+      const account = currentAccount();
+      return !(account && account.selfMute === false);
+    },
+    get selfDeaf() {
+      const account = currentAccount();
+      return !!(account && account.selfDeaf === true);
+    },
+    onVoiceConnected: () => {
+      const current = registry.get(name);
+      // Jangan timpa status reconnecting/error dengan voice_connected;
+      // health harus mencerminkan kondisi gateway juga.
+      if (current && (current.status === STATUS.VOICE_CONNECTING || current.status === STATUS.READY)) {
+        setStatus(registry, name, STATUS.VOICE_CONNECTED);
+      }
+      // Screenshare (Go Live) hanya untuk akun yang mengaktifkannya.
+      // Dipanggil ulang setiap rejoin; startScreenshare() membersihkan
+      // stream lama lebih dulu supaya tidak menumpuk proses ffmpeg.
+      const account = current && current.account;
+      if (account && account.stream && account.stream.enabled === true) {
+        startScreenshare(client, account.stream, name).catch((streamError) => {
+          console.error(`[ACCOUNT: ${name}] Screenshare gagal: ${streamError.message}`);
+        });
+      }
+    },
+  };
+}
+
+const WEB_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36';
+const WEB_SEC_CH_UA = '"Google Chrome";v="160", "Chromium";v="160", "Not=A?Brand";v="24"';
+
+/**
+ * Ganti fingerprint client menjadi Discord web (Chrome) untuk akun yang
+ * tokennya berasal dari sesi web/browser (account.clientType === 'web').
+ * Satu identitas dipakai untuk REST, X-Super-Properties, upgrade gateway,
+ * dan IDENTIFY. Field XSP `browser` wajib cocok dengan sumber token:
+ * token web = "Chrome", token desktop = "Discord Client".
+ */
+function applyWebFingerprint(client) {
+  Object.assign(client.options.http.headers, {
+    'User-Agent': WEB_USER_AGENT,
+    'accept-language': 'en-US,en;q=0.9',
+    'sec-ch-ua': WEB_SEC_CH_UA,
+    'sec-ch-ua-mobile': '?0',
+    'sec-ch-ua-platform': '"Windows"',
+  });
+  client.options.http.identityType = 'web';
+  client.options.ws.properties = {
+    os: 'Windows',
+    browser: 'Chrome',
+    device: '',
+    system_locale: 'en-US',
+    has_client_mods: false,
+    browser_user_agent: WEB_USER_AGENT,
+    browser_version: '160.0.0.0',
+    os_version: '10',
+    os_arch: 'x64',
+    app_arch: 'x64',
+    referrer: '',
+    referring_domain: '',
+    referrer_current: '',
+    referring_domain_current: '',
+    release_channel: 'stable',
+    client_build_number: 701248,
+    client_event_source: null,
+    client_launch_id: randomUUID(),
+    launch_signature: randomUUID(),
+    client_heartbeat_session_id: randomUUID(),
+  };
 }
 
 /**
@@ -214,13 +317,33 @@ function startAccount(account, registry, deps = {}) {
 
   let client;
   try {
-    client = new ClientClass({ checkUpdate: false });
+    client = new ClientClass({
+      checkUpdate: false,
+      // Akun ini hidup di guild 1 juta member: MESSAGE_CREATE datang terus dan
+      // default 200 pesan/channel tidak pernah disapu. Bot tidak memakai pesan
+      // sama sekali, jadi cache dikecilkan + disapu berkala.
+      makeCache: Options.cacheWithLimits({
+        ...Options.defaultMakeCacheSettings,
+        MessageManager: 25,
+      }),
+      sweepers: {
+        ...Options.defaultSweeperSettings,
+        messages: { interval: 120, lifetime: 300 },
+        // Presence online member ikut menumpuk di guild besar dan tidak dipakai.
+        // Sweepers expect filter() to return a Collection predicate.
+        presences: { interval: 600, filter: () => () => true },
+      },
+    });
   } catch (error) {
     console.error(`[ACCOUNT: ${name}] Gagal membuat Client: ${error.message}`);
     setStatus(registry, name, STATUS.ERROR);
     return null;
   }
   registry.get(name).client = client;
+
+  if (account.clientType === 'web') {
+    applyWebFingerprint(client);
+  }
 
   const clearReconnectGrace = () => {
     const entry = registry.get(name);
@@ -312,27 +435,7 @@ function startAccount(account, registry, deps = {}) {
       console.error(`[ACCOUNT: ${name}] Failed to setup Rich Presence: ${error.message}`);
     }
 
-    const voiceOptions = {
-      accountName: name,
-      allowEnvFallback: account.allowEnvFallback === true,
-      selfMute: account.selfMute !== false,
-      onVoiceConnected: () => {
-        const current = registry.get(name);
-        // Jangan timpa status reconnecting/error dengan voice_connected;
-        // health harus mencerminkan kondisi gateway juga.
-        if (current && (current.status === STATUS.VOICE_CONNECTING || current.status === STATUS.READY)) {
-          setStatus(registry, name, STATUS.VOICE_CONNECTED);
-        }
-        // Screenshare (Go Live) hanya untuk akun yang mengaktifkannya.
-        // Dipanggil ulang setiap rejoin; startScreenshare() membersihkan
-        // stream lama lebih dulu supaya tidak menumpuk proses ffmpeg.
-        if (account.stream && account.stream.enabled === true) {
-          startScreenshare(client, account.stream, name).catch((streamError) => {
-            console.error(`[ACCOUNT: ${name}] Screenshare gagal: ${streamError.message}`);
-          });
-        }
-      },
-    };
+    const voiceOptions = buildVoiceOptions(registry, name, client);
 
     try {
       const voiceTarget = resolveVoiceChannelId(account.voiceChannelId, voiceOptions);
@@ -361,9 +464,13 @@ function startAccount(account, registry, deps = {}) {
 
   // Gateway disconnect permanen (close code unrecoverable): library tidak akan
   // reconnect sendiri -> status harus turun supaya /health tidak stale.
-  client.on('shardDisconnect', () => {
+  client.on('shardDisconnect', (event) => {
     if (client.ws?.destroyed) return;
-    markGatewayFatal('Gateway disconnect permanen (tidak akan reconnect otomatis), status error.');
+    const code = event && event.code !== undefined ? event.code : '?';
+    const reason = event && event.reason ? ` (${event.reason})` : '';
+    markGatewayFatal(
+      `Gateway disconnect permanen [close ${code}${reason}] (tidak akan reconnect otomatis), status error.`,
+    );
   });
 
   // Sesi invalid (mis. token dicabut): library berhenti reconnect dan menyerahkan
@@ -474,6 +581,85 @@ function stopAll(registry) {
       console.error(`[ACCOUNT: ${name}] Gagal destroy client: ${error.message}`);
     }
   }
+}
+
+/**
+ * Menghentikan satu akun saja lalu membuangnya dari registry. Dipakai control
+ * API saat akun dihapus dari accounts.json lalu config di-reload.
+ * @param {Map} registry Registry hasil startAll()
+ * @param {string} name Nama akun
+ * @returns {boolean} true kalau akun ditemukan dan dihentikan
+ */
+function stopAccount(registry, name) {
+  const entry = registry.get(name);
+  if (!entry) return false;
+
+  entry.destroyed = true;
+  if (entry.reconnectGraceTimer) {
+    clearTimeout(entry.reconnectGraceTimer);
+    entry.reconnectGraceTimer = null;
+  }
+  try {
+    if (entry.voiceHandler && typeof entry.voiceHandler.stop === 'function') {
+      entry.voiceHandler.stop();
+    }
+  } catch (error) {
+    console.error(`[ACCOUNT: ${name}] Gagal stop voice handler: ${error.message}`);
+  }
+  try {
+    if (entry.client) stopScreenshare(entry.client);
+  } catch (error) {
+    console.error(`[ACCOUNT: ${name}] Gagal stop screenshare: ${error.message}`);
+  }
+  try {
+    if (entry.client && typeof entry.client.destroy === 'function') {
+      entry.client.destroy();
+    }
+  } catch (error) {
+    console.error(`[ACCOUNT: ${name}] Gagal destroy client: ${error.message}`);
+  }
+
+  registry.delete(name);
+  return true;
+}
+
+/**
+ * Pindah (atau keluar dari) voice channel tanpa restart proses. Handler voice
+ * lama dihentikan lebih dulu supaya tidak ada dua koneksi aktif untuk akun yang
+ * sama; screenshare ikut mati karena terikat ke koneksi lama.
+ * @param {Map} registry Registry hasil startAll()
+ * @param {string} name Nama akun
+ * @param {?string} channelId ID channel tujuan; null/kosong = keluar dari voice
+ * @returns {{ ok: boolean, error?: string, channelId?: ?string }}
+ */
+function setVoiceChannel(registry, name, channelId) {
+  const entry = registry.get(name);
+  if (!entry || entry.destroyed) return { ok: false, error: 'account_not_found' };
+  const client = entry.client;
+  if (!client || !client.user) return { ok: false, error: 'not_ready' };
+
+  try {
+    if (entry.voiceHandler && typeof entry.voiceHandler.stop === 'function') {
+      entry.voiceHandler.stop();
+    }
+  } catch (error) {
+    console.error(`[ACCOUNT: ${name}] Gagal stop voice handler saat pindah channel: ${error.message}`);
+  }
+  entry.voiceHandler = null;
+
+  const target = typeof channelId === 'string' && channelId.trim() ? channelId.trim() : null;
+  entry.account.voiceChannelId = target;
+
+  if (!target) {
+    setStatus(registry, name, STATUS.READY);
+    console.log(`[ACCOUNT: ${name}] Keluar dari voice channel (control API).`);
+    return { ok: true, channelId: null };
+  }
+
+  setStatus(registry, name, STATUS.VOICE_CONNECTING);
+  entry.voiceHandler = setupVoiceChannel(client, target, buildVoiceOptions(registry, name, client));
+  console.log(`[ACCOUNT: ${name}] Pindah ke voice channel ${target} (control API).`);
+  return { ok: true, channelId: target };
 }
 
 /**
@@ -629,7 +815,10 @@ module.exports = {
   accountFromEnv,
   startAccount,
   startAll,
+  stopAccount,
   stopAll,
+  buildVoiceOptions,
+  setVoiceChannel,
   isVoiceHealthy,
   reloginAccount,
   startVoiceSupervisor,

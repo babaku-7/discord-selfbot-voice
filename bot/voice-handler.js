@@ -3,6 +3,24 @@
 const process = require('node:process');
 const { setTimeout } = require('node:timers');
 
+// Library melepas satu-satunya listener 'error' voice connection setelah
+// 'ready', sehingga error WS voice (mis. HTTP 521 dari voice server Discord)
+// menjadi unhandled dan mematikan seluruh proses. Guard ini dipasang sekali
+// per objek connection supaya listener tidak menumpuk saat rejoin berulang.
+const guardedConnections = new WeakSet();
+
+function guardVoiceErrors(connection, onError) {
+  if (!connection || typeof connection.on !== 'function') return;
+  if (guardedConnections.has(connection)) return;
+  guardedConnections.add(connection);
+  connection.on('error', onError);
+}
+
+function errorDetail(err) {
+  // Reject dari WS bisa berupa ErrorEvent (bukan Error), jadi .message kosong.
+  return err?.message || err?.error?.message || String(err);
+}
+
 function logPrefix(accountName) {
   return accountName ? `[ACCOUNT: ${accountName}]` : null;
 }
@@ -69,11 +87,17 @@ async function joinVoiceChannel(client, voiceChannelId, options = {}) {
       return;
     }
     // selfMute bisa diatur per akun (accounts.json "selfMute": false = unmute).
+    // selfDeaf bisa diatur per akun (accounts.json "selfDeaf": true = deafen).
     // Default tetap mute seperti perilaku sebelumnya.
     const selfMute = options.selfMute !== false;
-    const connection = await client.voice.joinChannel(channel, { selfMute });
+    const selfDeaf = options.selfDeaf === true;
+    const connection = await client.voice.joinChannel(channel, { selfMute, selfDeaf });
+    guardVoiceErrors(connection, (connectionError) => {
+      error(`Voice connection error: ${errorDetail(connectionError)}`);
+    });
     const muteLabel = selfMute ? 'Muted' : 'Unmuted';
-    if (prefix) log(`Joining voice channel... Berhasil bergabung: ${channel.name} (${muteLabel})`);
+    const deafLabel = selfDeaf ? 'Deafened' : 'Hearing';
+    if (prefix) log(`Joining voice channel... Berhasil bergabung: ${channel.name} (${muteLabel}, ${deafLabel})`);
     else console.log(`[INFO] Berhasil bergabung ke voice channel: ${channel.name} (${muteLabel})`);
     if (typeof options.onVoiceConnected === 'function') {
       try {
@@ -84,12 +108,13 @@ async function joinVoiceChannel(client, voiceChannelId, options = {}) {
     }
     return connection;
   } catch (err) {
-    if (channel && err.message.includes('Connection not established within 15 seconds')) {
+    const message = errorDetail(err);
+    if (channel && message.includes('Connection not established within 15 seconds')) {
       if (prefix) error(`Koneksi ke voice channel timeout: ${channel.name}.`);
       else console.error(`[ERROR] Koneksi ke voice channel timeout: ${channel.name}.`);
     } else {
-      if (prefix) error(`Gagal bergabung ke voice channel: ${err.message}`);
-      else console.error(`[ERROR] Gagal bergabung ke voice channel: ${err.message}`);
+      if (prefix) error(`Gagal bergabung ke voice channel: ${message}`);
+      else console.error(`[ERROR] Gagal bergabung ke voice channel: ${message}`);
     }
     return null;
   }

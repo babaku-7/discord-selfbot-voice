@@ -92,13 +92,15 @@ class FailingLoginClient extends FakeClient {
     assert.strictEqual(acc.account.allowEnvFallback, false, 'multi-account tidak boleh fallback env');
 
     const acc2 = validateAccount(
-      { name: 'b', token: 'tok', voiceChannelId: 'ch-1', rpc: ['invalid'] },
+      { name: 'b', token: 'tok', voiceChannelId: 'ch-1', rpc: ['invalid'], clientType: 'web' },
       2,
       usedNames,
     );
     assert.strictEqual(acc2.account.name, 'b-3', 'nama duplikat harus di-unique-kan');
     assert.strictEqual(acc2.account.voiceChannelId, 'ch-1');
     assert.strictEqual(acc2.account.rpc, null, 'rpc invalid harus dinonaktifkan');
+    assert.strictEqual(acc2.account.clientType, 'web', 'clientType web harus dipertahankan');
+    assert.strictEqual(acc.account.clientType, 'desktop', 'clientType default harus desktop');
 
     console.log('PASS 1: validasi account (token kosong, channel kosong, nama duplikat, rpc invalid)');
   }

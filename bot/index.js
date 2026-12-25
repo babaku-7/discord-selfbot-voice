@@ -13,6 +13,7 @@ const {
   startVoiceSupervisor,
 } = require('./account-manager.js');
 const { createHealthServer, isLoopbackHost, resolveHealthBinding } = require('./health.js');
+const { reloadAccounts } = require('./control.js');
 
 function validateLegacyEnvVars() {
   const requiredEnvVars = ['DISCORD_TOKEN', 'VOICE_CHANNEL_ID'];
@@ -85,12 +86,40 @@ function startBot(accounts) {
 
   server.listen(port, binding.host, () => {
     console.log(`[INFO] Health check server listening on http://${binding.host}:${port}/health`);
+    console.log(
+      '[INFO] Control API: GET /stats | POST /accounts/:name/stream|channel|reconnect | POST /reload',
+    );
     if (binding.downgraded) {
       console.warn(
         `[WARN] HOST=${requestedHost} tanpa HEALTH_TOKEN ditolak demi keamanan: health server di-bind ke 127.0.0.1 (tidak terekspos). Set HEALTH_TOKEN untuk bind ke ${requestedHost}.`,
       );
     } else if (!isLoopbackHost(binding.host)) {
       console.log('[INFO] Health check dilindungi HEALTH_TOKEN (header: Authorization: Bearer <token>).');
+    }
+  });
+
+  // Hot reload: SIGHUP membaca ulang accounts.json tanpa restart proses.
+  // Stream dan pindah channel langsung diterapkan; perubahan yang menyentuh
+  // sesi (token/rpc/selfMute/selfDeaf) hanya dilaporkan supaya akun sehat tidak
+  // diputus paksa. Pakai POST /accounts/<nama>/reconnect kalau mau diterapkan.
+  process.on('SIGHUP', () => {
+    console.log('[INFO] Menerima SIGHUP, memuat ulang accounts.json...');
+    const result = reloadAccounts(registry);
+    if (!result.ok) {
+      console.error(`[ERROR] Reload gagal: ${result.message || result.error}`);
+      return;
+    }
+    console.log(
+      `[INFO] Reload selesai: applied=[${result.applied.join(', ')}] started=[${result.started.join(
+        ', ',
+      )}] stopped=[${result.stopped.join(', ')}]`,
+    );
+    if (result.needsReconnect.length > 0) {
+      console.warn(
+        `[WARN] Perubahan butuh reconnect: ${result.needsReconnect.join(
+          ', ',
+        )} (POST /accounts/<nama>/reconnect)`,
+      );
     }
   });
 

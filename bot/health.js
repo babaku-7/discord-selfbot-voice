@@ -2,6 +2,7 @@
 
 const http = require('node:http');
 const { STATUS } = require('./account-manager.js');
+const control = require('./control.js');
 
 // Status akun yang dianggap ready untuk readiness check.
 // starting/logging_in/voice_connecting/reconnecting BELUM ready; error tentu tidak.
@@ -64,11 +65,78 @@ function isAuthorized(req, token) {
   return typeof value === 'string' && scheme.toLowerCase() === 'bearer' && value === token;
 }
 
+function sendJson(res, statusCode, body) {
+  res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+  res.end(`${JSON.stringify(body)}\n`);
+}
+
+function methodNotAllowed(res, allowed) {
+  res.writeHead(405, { 'Content-Type': 'application/json', Allow: allowed });
+  res.end(`${JSON.stringify({ error: 'method_not_allowed' })}\n`);
+}
+
 /**
- * HTTP health server:
- * - GET /health      : readiness -> 200 kalau minimal 1 akun ready, 503 kalau tidak
- * - GET /health/live : liveness  -> selalu 200 selama process hidup
- * - route lain       : 404
+ * Baca body JSON dengan batas ukuran. Request control API hanya berisi objek
+ * kecil, jadi 16 KB sudah sangat cukup dan mencegah body raksasa.
+ * @param {http.IncomingMessage} req
+ * @param {number} [limit]
+ * @returns {Promise<object>}
+ */
+function readJsonBody(req, limit = 16384) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(Object.assign(new Error('body_too_large'), { code: 'body_too_large' }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (chunks.length === 0) return resolve({});
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        reject(Object.assign(new Error('invalid_json'), { code: 'invalid_json' }));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+// Kode error dari control.js -> status HTTP. Kode yang tidak dikenal jadi 400.
+const ERROR_STATUS = {
+  account_not_found: 404,
+  not_ready: 409,
+  not_in_voice: 409,
+  stream_failed: 409,
+  relogin_failed: 409,
+  source_missing: 400,
+  accounts_file_not_found: 404,
+  invalid_file: 400,
+  invalid_json: 400,
+  body_too_large: 413,
+};
+
+function statusFor(result) {
+  if (result && result.ok) return 200;
+  return ERROR_STATUS[result && result.error] || 400;
+}
+
+/**
+ * HTTP health + control server:
+ * - GET  /health                        : readiness -> 200 kalau minimal 1 akun ready, 503 kalau tidak
+ * - GET  /health/live                   : liveness  -> selalu 200 selama process hidup
+ * - GET  /stats                         : detail proses + kondisi tiap akun (tanpa token)
+ * - POST /accounts/:name/stream         : {"enabled": true|false} nyalakan/matikan Go Live
+ * - POST /accounts/:name/channel        : {"channelId": "..."|null} pindah/keluar voice
+ * - POST /accounts/:name/reconnect      : relogin satu akun (akun lain tidak tersentuh)
+ * - POST /reload                        : baca ulang accounts.json lalu terapkan perubahan aman
+ * - route lain                          : 404
  *
  * Kalau HEALTH_TOKEN diisi (atau options.token diberikan), semua request wajib
  * menyertakan header `Authorization: Bearer <token>` (401 kalau tidak).
@@ -81,8 +149,10 @@ function isAuthorized(req, token) {
  */
 function createHealthServer(registry, options = {}) {
   const token = resolveHealthToken(options);
+  // Bisa di-override saat test supaya route control tidak menyentuh akun nyata.
+  const ctl = options.control || control;
 
-  return http.createServer((req, res) => {
+  return http.createServer(async (req, res) => {
     let pathname = '/';
     try {
       pathname = new URL(req.url, 'http://localhost').pathname;
@@ -96,22 +166,86 @@ function createHealthServer(registry, options = {}) {
       return;
     }
 
-    if (pathname === '/health/live') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(`${JSON.stringify({ status: 'ok', alive: true })}\n`);
-      return;
-    }
+    try {
+      if (pathname === '/health/live') {
+        sendJson(res, 200, { status: 'ok', alive: true });
+        return;
+      }
 
-    if (pathname !== '/health') {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(`${JSON.stringify({ error: 'not_found' })}\n`);
-      return;
-    }
+      if (pathname === '/health') {
+        const summary = summarizeRegistry(registry);
+        const ok = summary.ready > 0;
+        sendJson(res, ok ? 200 : 503, { status: ok ? 'ok' : 'unavailable', ...summary });
+        return;
+      }
 
-    const summary = summarizeRegistry(registry);
-    const ok = summary.ready > 0;
-    res.writeHead(ok ? 200 : 503, { 'Content-Type': 'application/json' });
-    res.end(`${JSON.stringify({ status: ok ? 'ok' : 'unavailable', ...summary })}\n`);
+      if (pathname === '/stats') {
+        if (req.method !== 'GET') return methodNotAllowed(res, 'GET');
+        sendJson(res, 200, ctl.getStats(registry));
+        return;
+      }
+
+      if (pathname === '/reload') {
+        if (req.method !== 'POST') return methodNotAllowed(res, 'POST');
+        const result = ctl.reloadAccounts(registry);
+        sendJson(res, statusFor(result), result);
+        return;
+      }
+
+      const accountRoute = /^\/accounts\/([^/]+)\/(stream|channel|reconnect)$/.exec(pathname);
+      if (accountRoute) {
+        if (req.method !== 'POST') return methodNotAllowed(res, 'POST');
+
+        let name;
+        try {
+          name = decodeURIComponent(accountRoute[1]);
+        } catch {
+          sendJson(res, 400, { error: 'invalid_account_name' });
+          return;
+        }
+        const action = accountRoute[2];
+
+        if (action === 'reconnect') {
+          const result = ctl.reconnect(registry, name);
+          sendJson(res, statusFor(result), result);
+          return;
+        }
+
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch (error) {
+          sendJson(res, ERROR_STATUS[error.code] || 400, { error: error.code || 'invalid_body' });
+          return;
+        }
+
+        if (action === 'stream') {
+          if (typeof body.enabled !== 'boolean') {
+            sendJson(res, 400, { error: 'enabled_boolean_required' });
+            return;
+          }
+          const result = await ctl.setStream(registry, name, body.enabled);
+          sendJson(res, statusFor(result), result);
+          return;
+        }
+
+        // action === 'channel'
+        if (!Object.prototype.hasOwnProperty.call(body, 'channelId')) {
+          sendJson(res, 400, { error: 'channelId_required' });
+          return;
+        }
+        const result = ctl.setChannel(registry, name, body.channelId);
+        sendJson(res, statusFor(result), result);
+        return;
+      }
+
+      sendJson(res, 404, { error: 'not_found' });
+    } catch (error) {
+      // Jangan biarkan error route mematikan server (dan seluruh bot).
+      console.error(`[HEALTH] Error menangani ${req.method} ${pathname}: ${error.message}`);
+      if (!res.headersSent) sendJson(res, 500, { error: 'internal_error' });
+      else res.end();
+    }
   });
 }
 

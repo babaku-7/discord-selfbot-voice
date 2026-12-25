@@ -281,10 +281,32 @@ class WebSocketShard extends EventEmitter {
       this.connectedAt = Date.now();
 
       // Adding a handshake timeout to just make sure no zombie connection appears.
-      const ws = (this.connection = WebSocket.create(gateway, wsQuery, {
+      const wsOptions = {
         handshakeTimeout: 30_000,
         agent: Util.verifyProxyAgent(client.options.ws.agent) ? client.options.ws.agent : undefined,
-      }));
+      };
+
+      // Issue discord.py-self #954: token web/invalidated kalau identitas
+      // REST dan upgrade WebSocket tidak konsisten. Untuk akun web, samakan
+      // User-Agent, client hints, Origin, dan Sec-Fetch-* pada handshake.
+      if (client.options.http.identityType === 'web') {
+        const h = client.options.http.headers;
+        wsOptions.headers = Object.fromEntries(
+          Object.entries({
+            'User-Agent': h['User-Agent'],
+            'Accept-Language': h['accept-language'] || 'en-US,en;q=0.9',
+            Origin: 'https://discord.com',
+            'Sec-CH-UA': h['sec-ch-ua'],
+            'Sec-CH-UA-Mobile': h['sec-ch-ua-mobile'],
+            'Sec-CH-UA-Platform': h['sec-ch-ua-platform'],
+            'Sec-Fetch-Dest': 'websocket',
+            'Sec-Fetch-Mode': 'websocket',
+            'Sec-Fetch-Site': 'same-origin',
+          }).filter(([, value]) => value !== undefined),
+        );
+      }
+
+      const ws = (this.connection = WebSocket.create(gateway, wsQuery, wsOptions));
       ws.onopen = this.onOpen.bind(this);
       ws.onmessage = this.onMessage.bind(this);
       ws.onerror = this.onError.bind(this);

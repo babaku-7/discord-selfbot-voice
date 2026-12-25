@@ -391,6 +391,62 @@ committed, as a template).
 > failure or penalty on one account does not technically affect the others,
 > but every account carries the same risk.
 
+## Control API & Rolling Restart
+
+The health server (default `127.0.0.1:3000`) also doubles as a control API so
+small changes do not require restarting the process — a restart disconnects
+voice for every account at once.
+
+| Method | Path | Body | Function |
+| --- | --- | --- | --- |
+| `GET` | `/health` | – | Readiness check (200 when at least one account is ready) |
+| `GET` | `/health/live` | – | Process liveness |
+| `GET` | `/stats` | – | Process memory + per-account status/voice/stream |
+| `POST` | `/accounts/:name/stream` | `{"enabled":true\|false}` | Enable/disable Go Live for that account |
+| `POST` | `/accounts/:name/channel` | `{"channelId":"123"}` or `{"channelId":null}` | Move/leave voice without restarting |
+| `POST` | `/accounts/:name/reconnect` | – | Relogin one account (others stay in voice) |
+| `POST` | `/reload` | – | Re-read `accounts.json` and apply safe changes |
+
+Examples:
+
+```bash
+curl -s http://127.0.0.1:3000/stats
+curl -s -X POST -H 'content-type: application/json' \
+  -d '{"enabled":false}' http://127.0.0.1:3000/accounts/account1/stream
+curl -s -X POST http://127.0.0.1:3000/accounts/account1/reconnect
+```
+
+If `HEALTH_TOKEN` is set, every request must include an
+`Authorization: Bearer <token>` header. Without a token, the server only binds
+to loopback; a non-loopback `HOST` is automatically downgraded to `127.0.0.1`.
+
+`SIGHUP` does the same as `POST /reload`:
+
+```bash
+kill -HUP "$(pm2 pid discord-selfbot-voice)"
+```
+
+Changes to `stream` and `voiceChannelId` are applied immediately. Changes that
+touch the session (`token`, `rpc`, `selfMute`, `selfDeaf`) are only reported as
+`needsReconnect` — healthy accounts are not forcibly disconnected. A
+`stream.enabled` value changed through the control API is in-memory only;
+`accounts.json` remains the source of truth on the next reload.
+
+### Rolling restart
+
+`pm2 restart` disconnects voice for every account at once. To minimize
+downtime, use the script that relogs one account at a time and waits for it to
+return to voice before continuing:
+
+```bash
+./tools/rolling-restart.sh            # all accounts
+./tools/rolling-restart.sh account1 account2   # specific accounts
+HEALTH_TOKEN=... ./tools/rolling-restart.sh
+```
+
+The script needs `curl` and `node`, and uses `BASE_URL` (default
+`http://127.0.0.1:3000`) and `TIMEOUT` seconds per account (default 120).
+
 ## Deploying to Render
 
 1. Connect the repository to Render as a Web Service.
@@ -410,7 +466,8 @@ A health check is available on port `PORT` (default `3000`), listening on
   (ready), `503` if none are. The JSON body contains per-account status
   (without credentials).
 * `GET /health/live` — liveness: always `200` while the process is alive.
-* Other routes return `404`.
+* `GET /stats` and the control API routes are documented in
+  Control API & Rolling Restart above. Unknown routes return `404`.
 * If `HEALTH_TOKEN` is set, every request must include an
   `Authorization: Bearer <token>` header (`401` otherwise).
 * The health server never opens without authentication: `HOST=0.0.0.0`
