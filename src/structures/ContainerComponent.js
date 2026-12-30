@@ -13,10 +13,12 @@ class ContainerComponent extends BaseMessageComponent {
 
   /**
    * @param {ContainerComponent | APIContainerComponent} [data={}] The data
+   * @param {Client} [client] The client constructing this ContainerComponent, if provided
    */
-  constructor(data = {}) {
+  constructor(data = {}, client = null) {
     super({ type: 'CONTAINER' });
 
+    this.client = client;
     this.setup(data);
   }
 
@@ -26,7 +28,7 @@ class ContainerComponent extends BaseMessageComponent {
      * Components of the type action row, text display, section, media gallery, separator, or file
      * @type {ContainerComponents[]}
      */
-    this.components = data.components?.map(c => BaseMessageComponent.create(c)) ?? [];
+    this.components = data.components?.map(c => BaseMessageComponent.create(c, this.client)) ?? [];
 
     /**
      * Color for the accent on the container as RGB from 0x000000 to 0xFFFFFF

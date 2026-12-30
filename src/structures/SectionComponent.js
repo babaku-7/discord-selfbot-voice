@@ -11,10 +11,12 @@ class SectionComponent extends BaseMessageComponent {
 
   /**
    * @param {SectionComponent | APISectionComponent} [data={}] The data
+   * @param {Client} [client] The client constructing this SectionComponent, if provided
    */
-  constructor(data = {}) {
+  constructor(data = {}, client = null) {
     super({ type: 'SECTION' });
 
+    this.client = client;
     this.setup(data);
   }
 
@@ -24,13 +26,13 @@ class SectionComponent extends BaseMessageComponent {
      * One to three text components
      * @type {TextDisplayComponent[]}
      */
-    this.components = data.components?.map(c => BaseMessageComponent.create(c)) ?? [];
+    this.components = data.components?.map(c => BaseMessageComponent.create(c, this.client)) ?? [];
 
     /**
      * A thumbnail or a button component, with a future possibility of adding more compatible components
      * @type {ThumbnailComponent|MessageButton}
      */
-    this.accessory = BaseMessageComponent.create(data.accessory) ?? null;
+    this.accessory = BaseMessageComponent.create(data.accessory, this.client) ?? null;
   }
 
   /**

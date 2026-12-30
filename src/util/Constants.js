@@ -1649,8 +1649,19 @@ exports.MessageComponentTypes = createEnum([
   'FILE',
   'SEPARATOR',
   null,
-  null,
+  'CONTENT_INVENTORY_ENTRY',
   'CONTAINER',
+  'LABEL',
+  'FILE_UPLOAD',
+  null,
+  'RADIO_GROUP',
+  'CHECKBOX_GROUP',
+  'CHECKBOX',
+  'COLLAPSIBLE',
+  'OVERFLOW_MENU',
+  'MENU_ACTION_ITEM',
+  null,
+  'COLOR_PICKER',
 ]);
 
 /**

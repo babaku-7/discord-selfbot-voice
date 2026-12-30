@@ -109,7 +109,7 @@ class BaseMessageComponent {
       }
       case MessageComponentTypes.SECTION: {
         const SectionComponent = require('./SectionComponent');
-        component = data instanceof SectionComponent ? data : new SectionComponent(data);
+        component = data instanceof SectionComponent ? data : new SectionComponent(data, client);
         break;
       }
       case MessageComponentTypes.TEXT_DISPLAY: {
@@ -139,12 +139,14 @@ class BaseMessageComponent {
       }
       case MessageComponentTypes.CONTAINER: {
         const ContainerComponent = require('./ContainerComponent');
-        component = data instanceof ContainerComponent ? data : new ContainerComponent(data);
+        component = data instanceof ContainerComponent ? data : new ContainerComponent(data, client);
         break;
       }
       default:
         if (client) {
           client.emit(Events.DEBUG, `[BaseMessageComponent] Received component with unknown type: ${data.type}`);
+          const UnknownComponent = require('./UnknownComponent');
+          component = new UnknownComponent(data);
         } else {
           throw new TypeError('INVALID_TYPE', 'data.type', 'valid MessageComponentType');
         }
